@@ -51,7 +51,9 @@ const { DatabaseSync } = await import("node:sqlite");
 const src = await import(pathToFileURL(path.join(pluginRoot, "lib/session-source.js")).href);
 const handoff = await import(pathToFileURL(path.join(pluginRoot, "lib/handoff.js")).href);
 
-const sessionId = args.find((a) => a.startsWith("sess_")) || "sess_bce31f6b-a6fb-496d-8ee2-a40374d9f87b";
+// 会话 id 从命令行取；不给就自动挑最近活动的那个（不写死任何本机会话）
+const sessionId =
+  args.find((a) => a.startsWith("sess_")) || src.listSessions({ limit: 1 })[0]?.id;
 const read = src.readSessionEvents({ sessionId, contextWindow: 1048576 });
 ok(read.ok === true, `读到真实会话 ${sessionId.slice(0, 24)}`);
 if (!read.ok) { console.log(`\x1b[31m${read.reason}\x1b[0m`); process.exit(1); }

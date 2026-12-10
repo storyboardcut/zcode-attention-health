@@ -280,9 +280,6 @@ lib import ok, sessions: 2
 - 早期的 `render-check.mjs` 曾在**同一个页面**里点按钮让剪贴板变过（3,612 字符），
   但那是非沙箱环境，不代表真实使用；该结论已作废，改为上面这条。
 
-> 关于 DSH 原版位置：**已确认本机装了原版**，路径为
-> `C:\Users\admin\AppData\Local\Tabbit Browser\User Data\DSH\profiles\web\node_modules\dsh-attention-health`
-> （符号链接到 pnpm 目录，版本 0.1.3）。我局早期说「本机没有 DSH」是错的。
 > 逐文件比对结果：核心算法 9 个文件与原版**字节一致**，只有 `prices/history/guard-log` 三个改了落点、
 > `handoff-render` 加了一处可选的 `goalFallbackNote`（默认行为不变）。
 > 但该 profile 下没有 `sessions/` 日志，所以**仍无法拿同一份真实数据跑原版与新版的对照**。

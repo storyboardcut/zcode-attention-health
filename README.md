@@ -6,8 +6,6 @@
 移植自 [donghangxunlang-cmd/dsh-attention-health](https://github.com/donghangxunlang-cmd/dsh-attention-health)
 （作者东寒云浪，MIT 许可，上游版本 0.1.3）。
 
-本机原版基准（只读参照，未改动）：
-`C:\Users\admin\AppData\Local\Tabbit Browser\User Data\DSH\profiles\web\node_modules\dsh-attention-health`。
 核心算法 9 个文件与原版**字节一致**；改动集中在数据源、界面与守卫接线，详见 `PORTING.md`。
 
 ---
