@@ -1,0 +1,12 @@
+# 界面验收截图（含会话标题/项目路径/模型名，属本机隐私信息）
+tools/_ui-shots/
+
+# 临时渲染产物
+*.tmp
+.tmp*
+
+# 运行时数据（不该进仓库）
+config.json
+*-history.jsonl
+guard-trips.jsonl
+prices.json

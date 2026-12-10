@@ -1,0 +1,79 @@
+{
+  "name": "attention-health",
+  "version": "0.2.0",
+  "description": "长会话健康度提示（输入框状态条）+ 思考复读拦截 + 零模型交接文档。全部本地规则，不调用模型、不联网、不上传。",
+  "author": {
+    "name": "移植自 donghangxunlang-cmd/dsh-attention-health（东寒云浪，MIT）"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/donghangxunlang-cmd/dsh-attention-health",
+  "keywords": [
+    "context",
+    "session-health",
+    "reasoning-loop",
+    "handoff",
+    "long-session"
+  ],
+  "skills": "skills",
+  "commands": "commands",
+  "extension": {
+    "engines": {
+      "zcode": "^1.0.0"
+    },
+    "main": "./extension-main.cjs",
+    "grants": [
+      "sessions.read",
+      "sessions.write"
+    ],
+    "activationEvents": [
+      "onAvailable"
+    ],
+    "contributes": {
+      "commands": [
+        {
+          "id": "open-health",
+          "title": {
+            "zh-CN": "打开会话健康与交接",
+            "en-US": "Open Session Health & Handoff"
+          }
+        },
+        {
+          "id": "copy-handoff",
+          "title": {
+            "zh-CN": "复制交接内容",
+            "en-US": "Copy handoff"
+          }
+        }
+      ],
+      "views": [
+        {
+          "id": "health",
+          "title": {
+            "zh-CN": "会话健康与交接",
+            "en-US": "Session Health & Handoff"
+          },
+          "icon": "activity",
+          "scope": "app"
+        }
+      ]
+    }
+  },
+  "slots": {
+    "composer.status": [
+      {
+        "id": "health-chip",
+        "icon": "activity",
+        "title": {
+          "zh-CN": "会话健康",
+          "en-US": "Session health"
+        },
+        "target": {
+          "command": "open-health"
+        }
+      }
+    ]
+  },
+  "description_i18n": {
+    "zh-CN": "长会话健康度提示（输入框状态条）+ 思考复读拦截 + 零模型交接文档。全部本地规则，不调用模型、不联网、不上传。"
+  }
+}

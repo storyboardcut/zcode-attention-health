@@ -1,0 +1,10 @@
+{
+  "name": "attention-health",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "ZCode 移植版：长会话健康度提示、思考复读拦截、零模型交接文档",
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
