@@ -242,9 +242,12 @@ async function activate(ctx, deps = {}) {
     const glyph = { continue: "●", costNote: "·", prepare: "○", handoff: "●", compact: "●" }[advice] || "●";
     const levelText = { ok: "正常", watch: "留意", warn: "偏大", critical: "过大" }[snapshot.level] || "正常";
 
-    const sizeText = snapshot.usedTokens
-      ? `${Math.round(snapshot.usedTokens / 1000)}k`
-      : "规模未知";
+    // 新会话（草稿阶段）没有任何数据 → 说「新会话」，不能显示「0k」
+    // （「0k」会被读成"上下文很空"，而真相是"还没开始，无从判断"）
+    const sizeText =
+      snapshot.usedTokensSource === "no-data" || !snapshot.usedTokens
+        ? "新会话"
+        : `${Math.round(snapshot.usedTokens / 1000)}k`;
     const signals = (snapshot.signals || []).slice(0, 1).join("、");
 
     let text = `${glyph} ${levelText} · ${sizeText}`;
@@ -357,6 +360,12 @@ async function activate(ctx, deps = {}) {
     if (!sessionId) return null;
 
     // 命中缓存：库没动 且 3 秒内算过
+    //
+    // ⚠️ 但「库没动」不代表「结论没变」（2026-12-11）：新会话发出第一条消息时，
+    // 宿主的 phase 会从 `draft-preview` 切到 `request`，此时**没写入任何新 part**的可能存在
+    // （系统提示已经在库里了），于是快照被误当成"没变"沿用旧值 ——
+    // 表现正是「新会话占用数值要过一会儿才对」。
+    // 所以缓存命中时额外比一次 phase：变了就作废缓存。
     const fp = dbFingerprint();
     const hit = healthCache.get(sessionId);
     if (
@@ -366,13 +375,30 @@ async function activate(ctx, deps = {}) {
       hit.size === fp.size &&
       Date.now() - hit.at < HEALTH_CACHE_TTL_MS
     ) {
-      return hit.snap;
+      // phase 是「同一份库、不同语义」的唯一信号，必须核对
+      let samePhase = true;
+      try {
+        const comp = await Promise.race([
+          ctx.context.get({ sessionId }),
+          new Promise((r) => setTimeout(() => r(null), 600)),
+        ]);
+        const nowPhase = typeof comp?.phase === "string" ? comp.phase : null;
+        if (nowPhase !== hit.hostPhase) samePhase = false;
+      } catch { /* 探不到就信缓存，避免为一次探测拖慢 */ }
+      if (samePhase) return hit.snap;
+      healthCache.delete(sessionId);
     }
 
     try {
       const snap = await computeHealthInner(sessionId);
       if (snap && fp) {
-        healthCache.set(sessionId, { at: Date.now(), mtimeMs: fp.mtimeMs, size: fp.size, snap });
+        healthCache.set(sessionId, {
+          at: Date.now(),
+          mtimeMs: fp.mtimeMs,
+          size: fp.size,
+          hostPhase: snap.hostPhase ?? null,   // 缓存命中要比对 phase
+          snap,
+        });
         while (healthCache.size > HEALTH_CACHE_MAX) {
           healthCache.delete(healthCache.keys().next().value);
         }
@@ -394,6 +420,7 @@ async function activate(ctx, deps = {}) {
     // 宿主这个接口只是"锦上添花"（提供权威窗口），拿不到就按模型名兜底，绝不能拖住主流程。
     let contextWindow;
     let usedTokensFromHost;
+    let hostPhase = null;
     try {
       const comp = await Promise.race([
         ctx.context.get({ sessionId }),
@@ -402,8 +429,21 @@ async function activate(ctx, deps = {}) {
       if (comp) {
         const win = comp?.model?.contextWindow;
         if (typeof win === "number" && win > 0) contextWindow = win;
+
+        // ── 新会话的数值为什么不准（2026-12-11 修复）──
+        //
+        // 宿主这个接口的 `phase` 有两种取值：`request`（已有真实请求）与
+        // `draft-preview`（还没发消息，只是**草稿预览的估算**）。
+        // 早期代码完全没读 phase，把草稿阶段的估算当成真实占用 —— 新会话刚打开时，
+        // 那个数只包含系统提示等固定部分，和实际差很多；等用户发出第一条消息、
+        // phase 切到 `request` 后才变准，表现就是「过一会儿才对」。
+        //
+        // 处置：草稿阶段的用量**不可信**，标记出来，交给下面的逻辑跟折叠值比对。
+        hostPhase = typeof comp?.phase === "string" ? comp.phase : null;
         const used = comp?.providerContextTokens ?? comp?.providerInputTokens ?? comp?.estimatedTokens;
-        if (typeof used === "number" && Number.isFinite(used) && used > 0) usedTokensFromHost = used;
+        if (typeof used === "number" && Number.isFinite(used) && used > 0 && hostPhase !== "draft-preview") {
+          usedTokensFromHost = used;
+        }
       }
     } catch { /* 拿不到就走兜底 */ }
 
@@ -441,6 +481,12 @@ async function activate(ctx, deps = {}) {
       );
       usedTokens = foldedTokens;
       usedTokensSource = "folded-override";
+    }
+    // 新会话还没发消息（草稿阶段）且没有任何折叠值 → **真的没有数据**。
+    // 此时不能显示「0k / 占窗口 0%」——那会被读成"很空、随便用"，
+    // 而真相是"还没开始，无从判断"。与上游「缺数据就说不确定」同一原则。
+    if (usedTokens === 0 && foldedTokens === 0 && hostPhase === "draft-preview") {
+      usedTokensSource = "no-data";
     }
 
     // ── 守卫记录接回判定链（问题 1）──
@@ -538,6 +584,7 @@ async function activate(ctx, deps = {}) {
       usedTokens,
       usedTokensSource,
       foldedTokens,
+      hostPhase,
       contextWindow: cw,
       windowPercent: health.windowPercent,
       effectivePercent: health.effectivePercent,
@@ -831,6 +878,8 @@ async function activate(ctx, deps = {}) {
 
   let refreshTimer = null;
   let refreshing = false;
+  /** 刷新期间又被调度过（算完要补一次，见 refreshSlot 的注释）。 */
+  let refreshPending = false;
 
   async function refreshSlot() {
     if (refreshing) return;
@@ -847,10 +896,25 @@ async function activate(ctx, deps = {}) {
       log.warn("刷新状态条失败：", errMsg(e));
     } finally {
       refreshing = false;
+      // ⚠️ 算完再看一眼有没有「算的期间又来了新变化」（2026-12-11）。
+      //
+      // 上面 `if (refreshing) return` 会把并发请求直接丢掉。新会话刚发消息时恰恰是
+      // 事件连发的时刻：第一次刷新还在跑，后来的全部被吞 —— 于是状态条停在旧值，
+      // 要等下一次事件才更新（表现就是「过一会儿才对」）。
+      // 现在改成：如果等待期间被调度过，算完立刻补一次。
+      if (refreshPending) {
+        refreshPending = false;
+        scheduleRefresh(120);
+      }
     }
   }
 
   function scheduleRefresh(delay = 800) {
+    // 正在算的时候先记一笔：算完会立刻补一次（否则这次请求被白吞）
+    if (refreshing) {
+      refreshPending = true;
+      return;
+    }
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
@@ -869,11 +933,19 @@ async function activate(ctx, deps = {}) {
   disposables.push(
     ctx.context.onDidChange((e) => {
       if (!e || !e.sessionId) return;
+      // ⚠️ 必须清掉这个会话的缓存（2026-12-11 修复「新会话数值要等一会儿才对」）。
+      //
+      // 健康态缓存的有效期是 3 秒，而宿主在「发消息 → phase 切到 request」时
+      // 会连发多次 context 变化。若不清缓存，刷新拿到的是发消息前的旧快照，
+      // 用户看到的就是「数值过一会儿才变」。
+      // 文件没变但**语义变了**（草稿估算 → 真实请求），所以这里按事件主动失效。
+      healthCache.delete(e.sessionId);
       // 视图开着就通知它重取
       for (const v of healthViews) {
         try { v.notify(STATE_URI); } catch { /* ignore */ }
       }
-      scheduleRefresh(1200);
+      // 缩短延迟：新会话发完消息后要尽快反映出真实占用
+      scheduleRefresh(300);
     }),
   );
 

@@ -410,6 +410,55 @@ section("代码审查修复｜8 项");
   ok(/dbFingerprint/.test(ext), "缓存键含数据库 mtime/size（库变了会重算）");
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   2026-12-11 用户报告的两个问题
+   ═══════════════════════════════════════════════════════════════ */
+section("新会话数值 + 粘贴附件（2026-12-11）");
+
+{
+  const ext = fs.readFileSync(path.join(pluginRoot, "extension-main.cjs"), "utf8");
+  const view = fs.readFileSync(path.join(pluginRoot, "extension-view-health.js"), "utf8");
+  const srcLib = fs.readFileSync(path.join(pluginRoot, "lib/session-source.js"), "utf8");
+
+  // 问题1：草稿阶段（draft-preview）的用量不可信，必须识别
+  ok(/hostPhase/.test(ext), "读取宿主返回的 phase 字段");
+  ok(/hostPhase !== "draft-preview"/.test(ext), "草稿阶段不用宿主的估算用量");
+  ok(/no-data/.test(ext), "无数据时标记 no-data（不显示 0%）");
+  ok(/新会话还没有对话记录/.test(view), "视图对新会话给出明确说明");
+
+  // 问题1：刷新时机
+  ok(/healthCache\.delete\(e\.sessionId\)/.test(ext), "context 变化时清掉该会话缓存");
+  ok(/refreshPending/.test(ext), "刷新期间的新请求会补跑（不被吞）");
+  ok(/hostPhase: snap\.hostPhase/.test(ext), "缓存里存了 phase");
+  ok(/nowPhase !== hit\.hostPhase/.test(ext), "phase 变了就作废缓存（否则切换后仍显示旧值）");
+
+  // 问题2：粘贴成附件的内容要能读成用户输入
+  ok(/metadata\?\.preview\?\.text/.test(srcLib), "从 paste 附件的 preview.text 取内容");
+  ok(/attachmentText/.test(srcLib), "附件内容并入用户输入");
+
+  // 实测：含交接文档的会话必须能读出请求
+  const ids = source.listSessions({ limit: 50 }).map((s) => s.id);
+  let hit = null;
+  for (const sid of ids) {
+    const r = source.readSessionEvents({ sessionId: sid });
+    if (!r.ok) continue;
+    if (!r.events.some((e) => e.type === "user/message")) continue;
+    // 找 part 里有 file 类型粘贴的会话
+    const probe = r.events.some((e) => (e.data?.content?.[0]?.text || "").includes("会话交接内容"));
+    if (probe) { hit = sid; break; }
+  }
+  if (hit) {
+    const r = source.readSessionEvents({ sessionId: hit });
+    const { foldSession } = await importAbs("lib/handoff.js");
+    const x = foldSession(r.events);
+    ok(x.userRequests.length > 0, `粘贴交接文档的会话能读出用户请求（${x.userRequests.length} 条）`);
+    ok(x.userRequests.some((u) => u.text.includes("会话交接内容")),
+       "交接文档内容进了用户请求（修复前为 0 条）");
+  } else {
+    console.log("  [33m⊘[0m 本机没有「粘贴交接文档」的会话，跳过端到端验证");
+  }
+}
+
 /* ── 收尾 ── */
 try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
 

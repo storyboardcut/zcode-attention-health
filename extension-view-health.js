@@ -199,7 +199,11 @@
     var advice = h.advice || "continue";
     var adviceCls = ["continue", "costNote", "prepare", "handoff"].indexOf(advice) >= 0 ? advice : "continue";
 
-    var meter = pct === null
+    var isNewSession = h.usedTokensSource === "no-data" || (!h.usedTokens && h.hostPhase === "draft-preview");
+    var meter = isNewSession
+      // 新会话还没有任何对话，占用率无从谈起 —— 说清楚，别显示 0%
+      ? '<div class="meter-label">新会话还没有对话记录 —— 占用率等发了第一条消息后再看</div>'
+      : pct === null
       ? '<div class="meter-label">声明窗口未知 —— 无法判断占用率（不猜数）</div>'
       : '<div class="meter-bar"><div class="meter-fill" style="width:' + pct.toFixed(1) +
         "%;background:" + lv.color + '"></div></div>' +
