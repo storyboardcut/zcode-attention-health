@@ -345,14 +345,44 @@ async function activate(ctx, deps = {}) {
   const HEALTH_CACHE_MAX = 3;
   const HEALTH_CACHE_TTL_MS = 3000;
 
-  function dbFingerprint() {
+  /**
+   * 数据库指纹 —— 缓存键。
+   *
+   * ⚠️ 为什么光有 mtime + size 不够（2026-12-13 修复压缩后数值不对）：
+   * 压缩（compaction）**改写的是已有行**，part 的 data 被替换成摘要，
+   * 总字节数可能几乎不变（甚至因为写摘要而略增），而 mtime 精度在某些文件系统上
+   * 也可能同毫秒 —— 于是「压缩发生了」这件事在指纹里体现不出来，缓存继续返回压缩前的旧快照。
+   * 表现：压缩横幅显示 91%→3%，状态条却还写着压缩前的大数。
+   *
+   * 所以额外把「压缩次数」和「最后一次压缩的 ID」并进指纹：
+   * 只要压缩发生，这两个值必变，缓存必然失效。
+   */
+  function dbFingerprint(sessionId) {
     const found = lib.locateDb();
     if (!found.ok) return null;
+    let mtimeMs = 0;
+    let size = 0;
     try {
       const st = fs.statSync(found.path);
-      return { mtimeMs: st.mtimeMs, size: st.size };
+      mtimeMs = st.mtimeMs;
+      size = st.size;
     } catch {
       return null;
+    }
+    return { mtimeMs, size, compactSig: compactionSignature(sessionId) };
+  }
+
+  /**
+   * 压缩签名（按会话）：`次数:最后一次的 pre/post token`。
+   * 压缩一发生这串必变 → 缓存必然失效。取不到返回空串，不影响其它失效条件。
+   */
+  function compactionSignature(sessionId) {
+    try {
+      const st = lib.compactionStats({ sessionId });
+      if (!st || !st.ok) return "";
+      return `${st.count}:${st.lastPre ?? ""}:${st.lastPost ?? ""}`;
+    } catch {
+      return "";
     }
   }
 
@@ -366,13 +396,14 @@ async function activate(ctx, deps = {}) {
     // （系统提示已经在库里了），于是快照被误当成"没变"沿用旧值 ——
     // 表现正是「新会话占用数值要过一会儿才对」。
     // 所以缓存命中时额外比一次 phase：变了就作废缓存。
-    const fp = dbFingerprint();
+    const fp = dbFingerprint(sessionId);
     const hit = healthCache.get(sessionId);
     if (
       hit &&
       fp &&
       hit.mtimeMs === fp.mtimeMs &&
       hit.size === fp.size &&
+      hit.compactSig === fp.compactSig &&
       Date.now() - hit.at < HEALTH_CACHE_TTL_MS
     ) {
       // phase 是「同一份库、不同语义」的唯一信号，必须核对
@@ -397,6 +428,7 @@ async function activate(ctx, deps = {}) {
           mtimeMs: fp.mtimeMs,
           size: fp.size,
           hostPhase: snap.hostPhase ?? null,   // 缓存命中要比对 phase
+          compactSig: fp.compactSig,           // 压缩发生就必须重算
           snap,
         });
         while (healthCache.size > HEALTH_CACHE_MAX) {
@@ -1154,6 +1186,7 @@ async function loadLib(log) {
       listSessions: source.listSessions,
       latestReasoningBlock: source.latestReasoningBlock,
       hasRunningRequest: source.hasRunningRequest,
+      compactionStats: source.compactionStats,
       buildHealthState: source.buildHealthState,
       // 守卫（上游原样）
       createLoopGuard: guard.createLoopGuard,

@@ -459,6 +459,40 @@ section("新会话数值 + 粘贴附件（2026-12-11）");
   }
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   压缩后数值不对（2026-12-13 用户报告）
+   ═══════════════════════════════════════════════════════════════ */
+section("压缩后数值｜缓存必须感知压缩");
+
+{
+  const ext = fs.readFileSync(path.join(pluginRoot, "extension-main.cjs"), "utf8");
+  const srcLib = fs.readFileSync(path.join(pluginRoot, "lib/session-source.js"), "utf8");
+
+  // 压缩改写已有 part，mtime/size 几乎不变 ⇒ 必须额外用「压缩签名」做缓存键
+  ok(/function compactionSignature\(sessionId\)/.test(ext), "有压缩签名函数");
+  ok(/compactSig: compactionSignature\(sessionId\)/.test(ext), "签名并入数据库指纹");
+  ok(/hit\.compactSig === fp\.compactSig/.test(ext), "缓存命中必须比对压缩签名");
+  ok(/compactSig: fp\.compactSig/.test(ext), "缓存写入带压缩签名");
+  ok(/healthCache\.delete\(e\.sessionId\)/.test(ext), "context 变化时清缓存");
+
+  // 数据层：压缩统计要过滤掉「边界标记」那种没有 token 数的 part
+  ok(/export function compactionStats/.test(srcLib), "数据层提供 compactionStats");
+  ok(/timelineStatus.*completed/.test(srcLib), "只统计「已完成」的摘要记录（避免与边界标记重复计数）");
+
+  // 实测：签名能区分不同压缩历史的会话
+  const a = source.compactionStats({ sessionId: "sess_91825e46-a145-4633-89da-a7f2252eb1d7" });
+  const b = source.compactionStats({ sessionId: "sess_2cd1e354-051c-4737-8e57-75b5b9dbeb43" });
+  ok(a.ok && b.ok, "两个会话都能读到压缩统计");
+  if (a.ok && b.ok) {
+    ok(a.count > 0, `会话A 有压缩记录（${a.count} 次）`);
+    ok(`${a.count}:${a.lastPre}:${a.lastPost}` !== `${b.count}:${b.lastPre}:${b.lastPost}`,
+       "两会话签名不同（签名能区分压缩状态）");
+    ok(typeof a.lastPre === "number" && typeof a.lastPost === "number",
+       `最后一次压缩的 pre/post 都取到了（${a.lastPre} → ${a.lastPost}）`);
+    ok(a.lastPost < a.lastPre, "压缩后 token 确实变小（这说明压缩记录是真的）");
+  }
+}
+
 /* ── 收尾 ── */
 try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
 
