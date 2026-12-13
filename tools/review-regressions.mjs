@@ -493,6 +493,41 @@ section("压缩后数值｜缓存必须感知压缩");
   }
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   2026-12-13 全仓审查修的两处
+   ═══════════════════════════════════════════════════════════════ */
+section("全仓审查｜文案拼接 + dispose 清理");
+
+{
+  const ext = fs.readFileSync(path.join(pluginRoot, "extension-main.cjs"), "utf8");
+  const srcLib = fs.readFileSync(path.join(pluginRoot, "lib/session-source.js"), "utf8");
+
+  // ① 文案里不能出现字面的 `"+"`（字符串拼接写错的痕迹）
+  ok(!/不是"\+"同一概念/.test(ext), "目标兜底文案没有字面 `\" + \"` 残留");
+
+  // ② dispose 必须清所有进程内缓存，否则扩展重载后新实例会读到旧缓存
+  const disposeStart = ext.indexOf("function dispose()");
+  const disposeBody = disposeStart < 0 ? "" : ext.slice(disposeStart, disposeStart + 900);
+  for (const name of ["healthCache", "eventCache", "guardStatsBySession", "guardSeen", "pendingCopy"]) {
+    const cleared =
+      disposeBody.includes(`${name}.clear()`) || disposeBody.includes(`${name} = null`);
+    ok(cleared, `dispose 清掉了 ${name}`);
+  }
+
+  // ③ 压缩统计的判据必须是 timelineStatus（不能数边界标记）
+  ok(/data LIKE '%"timelineStatus"%'/.test(srcLib), "压缩计数用 timelineStatus 判据");
+
+  // 实测：压缩统计与折叠层的 summaryCount 一致
+  const sid = "sess_91825e46-a145-4633-89da-a7f2252eb1d7";
+  const st = source.compactionStats({ sessionId: sid });
+  const { foldSession } = await importAbs("lib/handoff.js");
+  const x = foldSession(source.readSessionEvents({ sessionId: sid }).events);
+  if (st.ok) {
+    ok(st.count === x.summaryCount,
+       `压缩次数与折叠层一致（stats=${st.count} / 折叠=${x.summaryCount}）`);
+  }
+}
+
 /* ── 收尾 ── */
 try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
 

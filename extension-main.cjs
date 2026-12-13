@@ -69,7 +69,8 @@ const HOST_CONTEXT_TIMEOUT_MS = 2500;
  * （带阶段、轮次、阻塞原因），后者只是"最近说了句要干嘛"。所以文案里必须讲清楚。
  */
 const GOAL_FALLBACK_NOTE =
-  "ZCode 的会话记录里没有 goal 事件，这里取最近一条**实质性**请求代替（不是"+"同一概念：它只是最近说了要做什么，没有阶段/轮次/阻塞信息）";
+  "ZCode 的会话记录里没有 goal 事件，这里取最近一条**实质性**请求代替" +
+  "（不是同一概念：它只是最近说了要做什么，没有阶段/轮次/阻塞信息）";
 
 /* ─────────────────────────── 工具函数 ─────────────────────────── */
 
@@ -1146,6 +1147,21 @@ async function activate(ctx, deps = {}) {
     stopGuard();
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = null;
+    // ⚠️ 所有进程内缓存都要清（2026-12-13 审查发现原先一个都没清）。
+    // 扩展重载时会重新 activate，旧实例的缓存若留着：
+    //   · healthCache 会把「上一次激活时算的快照」当成有效缓存返回；
+    //   · eventCache 占着数万个事件对象不放（大会话一份就是几十 MB）；
+    //   · guardStatsBySession / guardSeen 让新实例误以为"这些块已经判过"。
+    healthCache.clear();
+    eventCache.clear();
+    guardStatsBySession.clear();
+    guardSeen.clear();
+    pendingCopy = null;
+    lastSnapshot = null;
+    lastSlotText = null;
+    lastSlotTooltip = null;
+    refreshing = false;
+    refreshPending = false;
     for (const d of disposables) {
       try { if (typeof d === "function") d(); } catch { /* ignore */ }
     }
