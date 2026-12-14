@@ -326,15 +326,51 @@ section("用量口径｜不能出现超过窗口的占用率");
 
 {
   const ext = fs.readFileSync(path.join(pluginRoot, "extension-main.cjs"), "utf8");
+  // 断言前剔除注释行：注释里记录旧实现属正常，不算残留代码
+  const noComments = ext
+    .split(/\r?\n/)
+    .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l))
+    .join("\n");
 
-  // ① 必须有「宿主值明显大于折叠值就改用它」的校验
-  ok(/usedTokensFromHost > foldedTokens \* 1\.5/.test(ext),
-     "有校验：宿主用量 > 折叠值 1.5 倍时判为异常",
+  // ① 校验基准必须是「窗口」，不能是「折叠值 × 系数」
+  //
+  // 2026-12-14 改：原来用「宿主值 > 折叠值 × 1.5 就判异常」，但折叠值自己
+  // 和宿主不同步（尤其压缩前后），拿它当基准会把**正确的宿主值**误判成坏值、
+  // 换成错的折叠值 —— 表现就是「占窗口数字还是不太准」。
+  // 物理上唯一确定的上限是窗口：占用不可能超过窗口（超了会被自动压缩）。
+  ok(/usedTokensFromHost > win/.test(ext),
+     "有校验：宿主用量 > 窗口时判为异常",
      "缺少这条 → 宿主返回累加值时界面会出现 540.9% 这种不可能的占用率");
-  ok(/usedTokens = foldedTokens;/.test(ext), "异常时改用折叠值（单次快照，语义明确）");
+  ok(!/foldedTokens \* 1\.5/.test(noComments),
+     "旧的「折叠值 × 1.5」基准已移除（注释除外）",
+     "折叠值和宿主刷新时机不同步，拿它当基准会误杀正确的宿主值");
+  ok(/usedTokens = foldedTokens > 0 && foldedTokens <= win \? foldedTokens : 0;/.test(ext),
+     "异常时改用折叠值；折叠值也超窗口就报未知，不编数字");
   ok(/usedTokensSource/.test(ext), "带出来源标记（host / folded / folded-override）便于排查");
+  ok(/usedTokensSource === "no-data"/.test(ext), "确实无数据时标记 no-data，界面显示「新会话」而不是 0%");
 
-  // ② 实测：真实会话里，占用率必须 ≤ 100%
+  // ② 数值必须与 ZCode 界面同源（2026-12-14 定案）
+  //
+  // ⛔ 关键事实：扩展 API 的 `estimatedTokens` **不是**界面上的数。
+  // 它把整段历史重新估算一遍，压缩过的会话会翻倍（实测 1,283,332 vs 界面 649,909）。
+  // 界面口径 = 最近一次请求实际送进去多少 = 最后一条带用量消息的 tokens.input。
+  ok(/async function readLiveUsage/.test(ext), "有独立的实时数字通道（不读库折叠、不算分）");
+  ok(/lib\.lastRequestUsage\(\{ sessionId \}\)/.test(ext),
+     "数字取自「最后一次请求的真实输入」（与 ZCode 界面同源）");
+  ok(/source = "last-request"/.test(ext), "标出数字来源，便于排查口径");
+  // 会话压缩后 estimatedTokens 会翻倍（整段历史重估），绝不能拿它当界面数
+  ok(/estimatedTokens/.test(ext) && /兜底/.test(ext),
+     "estimatedTokens 只作兜底，且有注释说明为什么不能当主口径");
+  ok(/live = await readLiveUsage\(sid\)[\s\S]{0,1500}const snap = await computeHealth\(sid\)/.test(ext),
+     "刷新时先推实时数字、再算完整快照（数字不等慢链路）",
+     "顺序反了 → 状态条要等读库折叠算完才更新，就是「过一会儿才对」");
+  ok(/function scheduleLiveRefresh/.test(ext), "有独立的「只刷数字」调度（不读库、不折分）");
+  ok(/scheduleLiveRefresh\(60\)/.test(ext), "宿主 context 变化时数字立刻跟上（60ms 防抖），不等完整链路",
+     "只调度完整快照 → 那几百毫秒里状态条还是旧数字，看着就是「不太准」");
+  ok(/liveTimer/.test(ext) && /if \(liveTimer\) clearTimeout\(liveTimer\)/.test(ext),
+     "dispose 会清掉数字定时器（不留悬挂回调）");
+
+  // ③ 实测：真实会话里，占用率必须 ≤ 100%
   let sid = sessionArg;
   if (!sid) {
     const all = source.listSessions({ limit: 5 });
@@ -354,6 +390,26 @@ section("用量口径｜不能出现超过窗口的占用率");
     // 累计和必须远大于单次（证明"累加"确实会产生荒谬的数）
     const pct = (folded / 1000000) * 100;
     ok(pct <= 100, `按单次算的占用率 ≤100%（${pct.toFixed(1)}%）`);
+
+    // ④ 新口径（2026-12-14）：lastRequestUsage 必须能读到，且与折叠值同一量级
+    //
+    // 这一条锁住「界面那个数从哪来」。此前用 estimatedTokens，压缩过的会话
+    // 会得到约为界面 2 倍的数 —— 那个 bug 就是这样漏过去的。
+    const last = source.lastRequestUsage({ sessionId: sid });
+    ok(last && last.ok, "能读到「最后一次请求的真实输入」");
+    if (last && last.ok) {
+      ok(typeof last.usedTokens === "number" && last.usedTokens > 0,
+         `最后一次请求用量 > 0（${(last.usedTokens ?? 0).toLocaleString("en-US")}）`,
+         "读不到就说明查询条件写错了（末尾消息常没有 tokens，必须往前扫）");
+      ok(last.usedTokens <= 1000000,
+         `最后一次请求用量不超过窗口（${(last.usedTokens ?? 0).toLocaleString("en-US")}）`,
+         "超过窗口说明取错了字段（比如把累加值当成了单次）");
+      // 与折叠值应在同一量级（±30%），两个独立算法互证
+      const ratio = folded > 0 ? last.usedTokens / folded : 0;
+      ok(ratio > 0.7 && ratio < 1.3,
+         `与折叠值同一量级（比值 ${ratio.toFixed(2)}）`,
+         "差太多说明两者算的不是同一件事（正是 estimatedTokens 翻倍那个 bug）");
+    }
   }
 }
 

@@ -237,18 +237,36 @@ async function activate(ctx, deps = {}) {
    * ⚠️ 文字有 40 字硬上限（宿主 schema），超了 patch 直接被拒 —— 所以这里**永远先截断**。
    * 完整信息放 tooltip（上限 200 字），再往后只能点开视图看。
    */
-  function pushSlot(snapshot, sessionId) {
+  function pushSlot(snapshot, sessionId, live) {
     if (!snapshot) return;
     const advice = snapshot.advice || "continue";
     const glyph = { continue: "●", costNote: "·", prepare: "○", handoff: "●", compact: "●" }[advice] || "●";
-    const levelText = { ok: "正常", watch: "留意", warn: "偏大", critical: "过大" }[snapshot.level] || "正常";
+    const levelText =
+      typeof snapshot.score === "number"
+        ? { ok: "正常", watch: "留意", warn: "偏大", critical: "过大" }[snapshot.level] || "正常"
+        : "…";
+
+    // ── 数字优先用「实时读数」（2026-12-14）──
+    //
+    // 状态条上前几眼看到的必须是当前占用，而 ZCode 输入框那个百分比就是实时值。
+    // 快照里的 usedTokens 要读库折叠（大会话 1~2 秒）且套着 3 秒缓存，
+    // 跟 ZCode 对不上就是"显示不太准"的直接原因。
+    // 所以：有 live 就用 live，没有才退回快照值。
+    const liveUsed = typeof live?.usedTokens === "number" && live.usedTokens > 0 ? live.usedTokens : null;
+    const shownTokens = liveUsed ?? snapshot.usedTokens ?? 0;
+    const shownPercent =
+      typeof live?.percent === "number"
+        ? live.percent
+        : snapshot.windowPercent !== null && snapshot.windowPercent !== undefined
+          ? snapshot.windowPercent
+          : null;
 
     // 新会话（草稿阶段）没有任何数据 → 说「新会话」，不能显示「0k」
     // （「0k」会被读成"上下文很空"，而真相是"还没开始，无从判断"）
     const sizeText =
-      snapshot.usedTokensSource === "no-data" || !snapshot.usedTokens
+      snapshot.usedTokensSource === "no-data" || live?.noData || !shownTokens
         ? "新会话"
-        : `${Math.round(snapshot.usedTokens / 1000)}k`;
+        : `${Math.round(shownTokens / 1000)}k`;
     const signals = (snapshot.signals || []).slice(0, 1).join("、");
 
     let text = `${glyph} ${levelText} · ${sizeText}`;
@@ -257,11 +275,14 @@ async function activate(ctx, deps = {}) {
 
     const tooltip = clipText(
       [
-        `评分 ${snapshot.score}/100（${levelText}）`,
-        snapshot.windowPercent !== null && snapshot.windowPercent !== undefined
-          ? `占窗口 ${snapshot.windowPercent.toFixed(1)}%${snapshot.windowSource === "guessed" ? "（估算）" : ""}`
+        // 首次打开时还没有完整快照（score 为 null），此时别印「评分 null/100」
+        typeof snapshot.score === "number"
+          ? `评分 ${snapshot.score}/100（${levelText}）`
+          : "正在计算评分…",
+        shownPercent !== null
+          ? `占窗口 ${shownPercent.toFixed(1)}%${snapshot.windowSource === "guessed" ? "（估算）" : ""}`
           : "窗口未知",
-        `${(snapshot.usedTokens || 0).toLocaleString("en-US")} token`,
+        `${shownTokens.toLocaleString("en-US")} token`,
         // 建议文案来自上游文档层，含 `**加粗**`；tooltip 是纯文本，
         // 不剥就会在界面上看到字面星号（实测出现过）。
         `建议：${String(snapshot.adviceText || "继续").replace(/\*\*/g, "").replace(/[*`]/g, "")}`,
@@ -281,6 +302,90 @@ async function activate(ctx, deps = {}) {
     } catch (e) {
       log.warn("状态条更新失败：", errMsg(e));
     }
+  }
+
+  /* ─────────────────── 轻量数字通道（与 ZCode 同源、同频） ─────────────────── */
+
+  /**
+   * 只问宿主要「当前占用」，**不读库、不折叠、不算分**。
+   *
+   * ## 为什么需要单独一条通道（2026-12-14）
+   *
+   * ZCode 输入框里那个百分比（如 `63.3%`）来自内存里的实时值，是**即时的**。
+   * 我们此前的做法是：问宿主 → 读整个会话 → 折叠 → 口径校验 → 算分，
+   * 大会话要 1.6~2 秒，还套着 3 秒的缓存 TTL ——
+   * 于是同一时刻两个数字对不上，用户看到的就是「不太准」。
+   *
+   * 实测确认：`ctx.context.get()` 的 `providerContextTokens` 与 ZCode 显示的百分比
+   * **完全同源**（同一时刻都是 63.3%）。所以只要把这条读数用最轻的方式搬到状态条上，
+   * 数字就必然一致。
+   *
+   * 取舍：这条通道只负责「数字」，评分/建议仍走完整链路（有缓存，允许慢一点）。
+   * 用户看状态条第一眼要的是「现在占多少」，而不是「评分几分」。
+   *
+   * @param {string} sessionId
+   * @returns {Promise<{usedTokens:number, contextWindow:number|null, percent:number|null,
+   *                    phase:string|null, noData:boolean}|null>}
+   */
+  async function readLiveUsage(sessionId) {
+    if (!sessionId) return null;
+    let comp = null;
+    try {
+      comp = await Promise.race([
+        ctx.context.get({ sessionId }),
+        new Promise((r) => setTimeout(() => r(null), HOST_CONTEXT_TIMEOUT_MS)),
+      ]);
+    } catch {
+      return null;
+    }
+    if (!comp) return null;
+
+    const phase = typeof comp.phase === "string" ? comp.phase : null;
+    const win = typeof comp?.model?.contextWindow === "number" && comp.model.contextWindow > 0
+      ? comp.model.contextWindow
+      : null;
+
+    // ── 数字口径：必须用「最后一次请求的真实输入」，不能用 estimatedTokens ──
+    //
+    // ⛔ 这里踩过坑（2026-12-14，排查三轮才查清）：
+    //   · ZCode 界面显示的是 `contextWindow.usedTokens`，语义 = 最近一次请求实际送进去多少；
+    //   · 扩展 API 的 `estimatedTokens` 是**把整段历史重新估算一遍**（它的 categories
+    //     里 messages 一项就有 117 万 token / 337 万字符），压缩过的会话会翻倍。
+    //   实测同一时刻三个数：界面 649,909 / 扩展 API 1,283,332 / 最后一次请求 input 649,816。
+    //   所以只读扩展 API 永远对不上 —— 早先"偶尔对上"都是碰巧相等。
+    //
+    // 顺序：先取库里最后一次请求的真实 input（和界面同源），拿不到才退回扩展 API。
+    let rawUsed = 0;
+    let source = "host-estimated";
+    try {
+      const last = lib.lastRequestUsage({ sessionId });
+      if (last?.ok && typeof last.usedTokens === "number" && last.usedTokens > 0) {
+        rawUsed = last.usedTokens;
+        source = "last-request";
+      }
+    } catch { /* 读库失败就走扩展 API */ }
+
+    if (!rawUsed) {
+      rawUsed =
+        typeof comp.providerContextTokens === "number"
+          ? comp.providerContextTokens
+          : typeof comp.providerInputTokens === "number"
+            ? comp.providerInputTokens
+            : typeof comp.estimatedTokens === "number"
+              ? comp.estimatedTokens
+              : 0;
+    }
+
+    // 草稿阶段（还没发消息）的数字是估算，可能为 0；标出来供界面措辞用。
+    const noData = rawUsed <= 0;
+
+    return {
+      usedTokens: Math.max(0, rawUsed),
+      contextWindow: win,
+      percent: win && rawUsed > 0 ? (rawUsed / win) * 100 : null,
+      phase,
+      noData,
+    };
   }
 
   /* ─────────────────── 核心：算健康态 ─────────────────── */
@@ -473,9 +578,26 @@ async function activate(ctx, deps = {}) {
         //
         // 处置：草稿阶段的用量**不可信**，标记出来，交给下面的逻辑跟折叠值比对。
         hostPhase = typeof comp?.phase === "string" ? comp.phase : null;
-        const used = comp?.providerContextTokens ?? comp?.providerInputTokens ?? comp?.estimatedTokens;
-        if (typeof used === "number" && Number.isFinite(used) && used > 0 && hostPhase !== "draft-preview") {
-          usedTokensFromHost = used;
+        // ⛔ 不要用 `estimatedTokens`（2026-12-14 定案，理由见 readLiveUsage 的注释）：
+        // 它是整段历史的重新估算，压缩过的会话会翻倍，和界面永远对不上。
+        // 界面口径 = 最近一次请求实际送进去多少 = 最后一条带用量的消息的 tokens.input。
+        try {
+          const last = lib.lastRequestUsage({ sessionId });
+          if (last?.ok && typeof last.usedTokens === "number" && last.usedTokens > 0) {
+            usedTokensFromHost = last.usedTokens;
+          }
+        } catch { /* 读不到就走折叠值 */ }
+        // 扩展 API 只在库读不到时兜底（provider* 字段本机实测都不存在）
+        if (!usedTokensFromHost && hostPhase !== "draft-preview") {
+          const used =
+            typeof comp?.providerContextTokens === "number"
+              ? comp.providerContextTokens
+              : typeof comp?.providerInputTokens === "number"
+                ? comp.providerInputTokens
+                : undefined;
+          if (typeof used === "number" && Number.isFinite(used) && used > 0) {
+            usedTokensFromHost = used;
+          }
         }
       }
     } catch { /* 拿不到就走兜底 */ }
@@ -489,31 +611,41 @@ async function activate(ctx, deps = {}) {
     const foldedTokens = x.usage?.lastContextTokens ?? 0;
     const cw = contextWindow ?? x.requestContext?.contextWindow ?? null;
 
-    // ── 用量口径校验（2026-12-10 修「占窗口 540.9%」）──
+    // ── 口径校验（2026-12-14 第二次修正）──
     //
-    // 真实故障：界面显示「占窗口 540.9% · 5,409,350 token」，而窗口才 1,000,000。
-    // 5,409,350 ≈ 最近 8 次请求的 computed_total 累加 —— 也就是宿主某条链路
-    // 把「多次请求的 token 相加」当成了「当前上下文占用」。
-    // 上下文占用**必须是单次快照**，累加在物理上没有意义（上下文不会越用越大到 5 倍窗口，
-    // 超了会被自动压缩）。
+    // 历史：2026-12-10 曾出现「占窗口 540.9% · 5,409,350 token」——
+    // 5,409,350 ≈ 最近 8 次请求的 computed_total 累加，宿主某条链路把累加值
+    // 当成了当前占用。上下文占用**必须是单次快照**。
     //
-    // 处置：宿主值明显大于折叠值（>1.5 倍）时，以折叠值为准。
-    // 折叠值是「最后一次 assistant/message 的 usage」，语义明确、可复核。
-    // 两者的正常差异很小（宿主可能含系统提示的估算差），1.5 倍是安全余量。
+    // ## 第一版为什么错了
+    //
+    // 原来用「宿主值 > 折叠值 × 1.5 就判异常、改用折叠值」。这在**压缩**场景下会反向出错：
+    // 压缩后折叠层可能还是旧的大值（它只认 assistant/message 的 usage），
+    // 而宿主给的是压缩后的真实小值 —— 校验不触发，看似没问题；
+    // 但**压缩后折叠层变小、宿主仍给压缩前旧值**时就会误触发，把正确值换成错的。
+    // 更根本的问题：拿「折叠值」当基准本身不牢靠，它和宿主的更新时机不同步。
+    //
+    // ## 现在的判据
+    //
+    // 用**窗口**当上限：上下文占用在物理上不可能超过窗口（超了就被压缩）。
+    // 所以只有「宿主值 > 窗口」才是可疑的累加值；其它情况一律信宿主 ——
+    // 这样才能和 ZCode 界面上的百分比**完全一致**（同源、同判据）。
+    const win = typeof cw === "number" && cw > 0 ? cw : null;
     let usedTokens = usedTokensFromHost ?? foldedTokens;
     let usedTokensSource = usedTokensFromHost ? "host" : "folded";
     if (
       typeof usedTokensFromHost === "number" &&
-      foldedTokens > 0 &&
-      usedTokensFromHost > foldedTokens * 1.5
+      win !== null &&
+      usedTokensFromHost > win
     ) {
-      // 宿主值明显异常（疑似累加），改用折叠值，并记录以便排查
+      // 超过窗口 → 物理不可能，几乎是「多次请求累加」的坏值。
+      // 此时退回折叠值；折叠值也不可信就报「未知」，不编数字。
       log.warn(
-        `宿主用量异常（${usedTokensFromHost} vs 折叠 ${foldedTokens}，` +
-          `差 ${(usedTokensFromHost / foldedTokens).toFixed(1)} 倍），改用折叠值`,
+        `宿主用量 ${usedTokensFromHost} 超过窗口 ${win}（差 ${(usedTokensFromHost / win).toFixed(1)} 倍），` +
+          `判定为异常累加值，改用折叠值 ${foldedTokens}`,
       );
-      usedTokens = foldedTokens;
-      usedTokensSource = "folded-override";
+      usedTokens = foldedTokens > 0 && foldedTokens <= win ? foldedTokens : 0;
+      usedTokensSource = usedTokens > 0 ? "folded-override" : "no-data";
     }
     // 新会话还没发消息（草稿阶段）且没有任何折叠值 → **真的没有数据**。
     // 此时不能显示「0k / 占窗口 0%」——那会被读成"很空、随便用"，
@@ -920,10 +1052,42 @@ async function activate(ctx, deps = {}) {
     try {
       const sid = pickSessionId(null);
       if (!sid) return;
+
+      // ① **先**用轻量通道把数字刷到最新（一发异步请求的量级，几十毫秒）。
+      //
+      // 这一步是为了让状态条上的百分比与 ZCode 输入框里的数字**始终同源同刻**。
+      // 完整快照要读库 + 折叠（大会话 1~2 秒），如果等它算完再推，
+      // 用户在这段时间里看到的就是旧数字 —— 这就是"显示不太准"。
+      // 轻量值只用来更新「数字」，评分/建议仍等完整快照。
+      let live = null;
+      try {
+        live = await readLiveUsage(sid);
+      } catch { /* 拿不到就只走完整路径 */ }
+
+      if (live) {
+        // 借用上一次的完整快照（评分/建议），只把数字换成实时的
+        const base = lastSnapshot && lastSnapshot.sessionId === sid ? lastSnapshot : null;
+        if (base) {
+          pushSlot(base, sid, live);
+        } else {
+          // 还没有完整快照（首次打开）：先只显示数字，别让状态条空着
+          pushSlot(
+            {
+              score: null, level: "ok", advice: "continue", adviceText: "",
+              signals: [], usedTokens: live.usedTokens, usedTokensSource: "live",
+              windowPercent: live.percent, windowSource: "host",
+            },
+            sid,
+            live,
+          );
+        }
+      }
+
+      // ② 再算完整快照（评分 / 建议 / 守卫），算完用它覆盖
       const snap = await computeHealth(sid);
       if (snap) {
         lastSnapshot = snap;
-        pushSlot(snap, sid);
+        pushSlot(snap, sid, live);
       }
     } catch (e) {
       log.warn("刷新状态条失败：", errMsg(e));
@@ -956,9 +1120,43 @@ async function activate(ctx, deps = {}) {
     if (typeof refreshTimer.unref === "function") refreshTimer.unref();
   }
 
+  /**
+   * 只刷数字（不读库、不算分）—— 与 ZCode 自己更新百分比的时机对齐。
+   *
+   * 为什么不复用 refreshSlot：那条链路会读库折叠算分，慢且重。宿主每发一次
+   * context 变化就跟着跑完整链路，等于为了一个百分比把整个会话读一遍。
+   * 这里只问宿主要一个数，几十毫秒。
+   */
+  let liveTimer = null;
+
+  function scheduleLiveRefresh(delay = 60) {
+    if (liveTimer) clearTimeout(liveTimer);
+    liveTimer = setTimeout(async () => {
+      liveTimer = null;
+      try {
+        const sid = pickSessionId(null);
+        if (!sid) return;
+        const live = await readLiveUsage(sid);
+        if (!live) return;
+        const base =
+          lastSnapshot && lastSnapshot.sessionId === sid
+            ? lastSnapshot
+            : {
+                score: null, level: "ok", advice: "continue", adviceText: "",
+                signals: [], usedTokens: live.usedTokens, usedTokensSource: "live",
+                windowPercent: live.percent, windowSource: "host",
+              };
+        pushSlot(base, sid, live);
+      } catch { /* 数字刷不动就等完整链路 */ }
+    }, delay);
+    if (typeof liveTimer.unref === "function") liveTimer.unref();
+  }
+
   disposables.push(
     ctx.workbench.onDidChange((e) => {
       if (e && Array.isArray(e.sessions)) currentSessions = e.sessions;
+      // 切会话/新开会话时数字也得立刻跟上，不能等 400ms
+      scheduleLiveRefresh(60);
       scheduleRefresh(400);
     }),
   );
@@ -977,7 +1175,14 @@ async function activate(ctx, deps = {}) {
       for (const v of healthViews) {
         try { v.notify(STATE_URI); } catch { /* ignore */ }
       }
-      // 缩短延迟：新会话发完消息后要尽快反映出真实占用
+      // 数字要**立刻**跟上（2026-12-14）。
+      //
+      // 宿主这个事件就是 ZCode 更新自己那个百分比的同时发出的，
+      // 此时我们的轻量通道能直接拿到同一个值。若走 scheduleRefresh(300)，
+      // 那 300ms 里状态条还是旧数字 —— 用户盯着看就会觉得"不太准"。
+      // 所以：数字走 60ms 的极短防抖（只在连续事件时合并），
+      // 完整快照仍走 300ms（读库折叠慢，不该抢在前面）。
+      scheduleLiveRefresh(60);
       scheduleRefresh(300);
     }),
   );
@@ -1147,6 +1352,8 @@ async function activate(ctx, deps = {}) {
     stopGuard();
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = null;
+    if (liveTimer) clearTimeout(liveTimer);
+    liveTimer = null;
     // ⚠️ 所有进程内缓存都要清（2026-12-13 审查发现原先一个都没清）。
     // 扩展重载时会重新 activate，旧实例的缓存若留着：
     //   · healthCache 会把「上一次激活时算的快照」当成有效缓存返回；

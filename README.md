@@ -27,12 +27,12 @@
 
 | 位置 | 内容 |
 |---|---|
-| **输入框状态条** | 一行小字，如 `● 正常 · 182k`；鼠标悬停有完整说明 |
-| **左侧导航「会话健康」** | 完整页面：评分、占用率、依据、交接文档生成 |
+| **输入框状态条** | 一个波浪图标；鼠标悬停显示「评分 · 占窗口 65.3% · 652,241 token · 建议」 |
 | **`session-health` 技能** | 让模型跑一次自检并讲给你听 |
 | **`/handoff` 命令** | 生成交接文档 |
 
-状态条点一下就打开详情页。
+状态条里的占用数字与 ZCode 输入框旁边那个百分比**同源同值**（同一时刻必然一致）。
+点一下波浪图标就打开详情页（评分、占用率、判断依据、交接文档）。
 
 这些界面入口是**移植时对应的等价物** —— 原版在 DSH 上挂在输入框下方的
 composer dock 里，能力相同、位置不同。不构成功能增量。
@@ -136,28 +136,28 @@ handoff.mjs                 改：数据源换成 sqlite（用法与输出格式
 
 ## 验证
 
-四套自动化测试（源码目录 **205 项**，全部通过）：
+四套自动化测试（源码目录 **257 项**，全部通过）：
 
 ```bash
-node tools/validate-manifest.mjs   # 63 项：清单严格校验（规则取自 ZCode app.asar 的 schema）
-node tools/smoke.mjs               # 54 项：模拟宿主跑 activate / 真实数据算分 / 交接文档 / CLI 路径
+node tools/validate-manifest.mjs   # 49 项：清单严格校验（规则取自 ZCode app.asar 的 schema）
+node tools/smoke.mjs               # 57 项：模拟宿主跑 activate / 真实数据算分 / 交接文档 / CLI 路径
 node tools/guard-e2e.mjs           # 27 项：造合成库 → 守卫真中断 → 计数进健康判断与文档
-node tools/review-regressions.mjs  # 55 项：七项适配修正 + 守卫计数两条路径 + 复制链路
+node tools/review-regressions.mjs  # 124 项：适配修正 + 守卫两条路径 + 复制链路 + 用量口径
 ```
 
-已装副本上跑同样四套为 **199 项**（`validate-manifest` 少 6 项，因市场清单与源码目录名检查对已装布局不适用，脚本按布局自动跳过）：
+已装副本上跑同样四套为 **251 项**（`validate-manifest` 少 6 项，因市场清单与源码目录名检查对已装布局不适用，脚本按布局自动跳过）：
 
 ```bash
-node tools/validate-manifest.mjs   # 57 项
-node tools/smoke.mjs               # 54 项
+node tools/validate-manifest.mjs   # 43 项
+node tools/smoke.mjs               # 57 项
 node tools/guard-e2e.mjs           # 27 项
-node tools/review-regressions.mjs  # 53 项
+node tools/review-regressions.mjs  # 124 项
 ```
 
 真实界面验证（需要 ZCode 在跑且已开调试端口，本机为 9229）：
 
 ```bash
-node tools/ui-verify.mjs           # 16 项：侧栏入口 / 状态条元素与可见性 / 沙箱里的详情页内容
+node tools/ui-verify.mjs           # 状态条元素与可见性 / 沙箱里的详情页内容
 ```
 
 所有测试都用**只读**方式访问真实数据库，且不写用户的运行目录。
@@ -166,12 +166,12 @@ node tools/ui-verify.mjs           # 16 项：侧栏入口 / 状态条元素与�
 
 | 项目 | 结果 |
 |---|---|
-| 插件被识别、安装、激活 | ✅ 日志 `activated in 31ms` |
-| 左侧栏「会话健康」入口 | ✅ 出现并可点开 |
-| 详情页显示真实数据 | ✅ 真实会话 25/100、887 轮、1,689,199 token，五项判断依据齐全 |
+| 插件被识别、安装、激活 | ✅ 日志 `activated in 24ms` |
+| 详情页显示真实数据 | ✅ 真实会话 25/100、887 轮、652,241 token，五项判断依据齐全 |
 | 交接文档生成 | ✅ 真实点击生成 14,078 字符 |
 | 状态条（波浪图标） | ✅ **可用**：悬停出 tooltip 显示完整健康信息；点击打开「会话健康与交接」面板 |
-| 状态条上的摘要文字 | ⚠️ 宿主把文案 `span` 设为 `display:none` → 「● 正常 · 182k」不直接显示在按钮上（信息在 tooltip 里） |
+| 状态条上的摘要文字 | ⚠️ 宿主把文案 `span` 设为 `display:none` → 一行摘要不直接显示在按钮上（信息在 tooltip 里） |
+| **占用数字与 ZCode 一致** | ✅ 连续 15 秒采样 5 次，两边同为 `653,426`（65.3%） |
 | 复制到剪贴板 | ✅ 已验证 | 真实点击「复制到剪贴板」→ 系统剪贴板里拿到完整交接文档（`Get-Clipboard` 实测 **13,922 字符**） |
 
 ### 仍未验证的部分
