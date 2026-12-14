@@ -536,16 +536,30 @@ section("压缩后数值｜缓存必须感知压缩");
   ok(/timelineStatus.*completed/.test(srcLib), "只统计「已完成」的摘要记录（避免与边界标记重复计数）");
 
   // 实测：签名能区分不同压缩历史的会话
-  const a = source.compactionStats({ sessionId: "sess_91825e46-a145-4633-89da-a7f2252eb1d7" });
-  const b = source.compactionStats({ sessionId: "sess_2cd1e354-051c-4737-8e57-75b5b9dbeb43" });
-  ok(a.ok && b.ok, "两个会话都能读到压缩统计");
-  if (a.ok && b.ok) {
-    ok(a.count > 0, `会话A 有压缩记录（${a.count} 次）`);
-    ok(`${a.count}:${a.lastPre}:${a.lastPost}` !== `${b.count}:${b.lastPre}:${b.lastPost}`,
-       "两会话签名不同（签名能区分压缩状态）");
+  //
+  // ⚠️ 不许硬编码真实会话 ID（那是用户的隐私数据，会被推到公开仓库）。
+  // 改成现场扫描：从最近会话里找一个有压缩记录的、再找一个签名不同的。
+  const candidates = source.listSessions({ limit: 12 }).map((s) => s.id);
+  const withCompaction = [];
+  for (const id of candidates) {
+    const st = source.compactionStats({ sessionId: id });
+    if (st.ok && st.count > 0) withCompaction.push({ id, st });
+    if (withCompaction.length >= 2) break;
+  }
+  if (withCompaction.length === 0) {
+    ok(false, "找不到有压缩记录的会话（这台机器上还没压缩过？）");
+  } else {
+    const a = withCompaction[0].st;
+    ok(a.ok, "能读到压缩统计");
+    ok(a.count > 0, `找到有压缩记录的会话（${a.count} 次）`);
     ok(typeof a.lastPre === "number" && typeof a.lastPost === "number",
        `最后一次压缩的 pre/post 都取到了（${a.lastPre} → ${a.lastPost}）`);
     ok(a.lastPost < a.lastPre, "压缩后 token 确实变小（这说明压缩记录是真的）");
+    if (withCompaction.length >= 2) {
+      const b = withCompaction[1].st;
+      ok(`${a.count}:${a.lastPre}:${a.lastPost}` !== `${b.count}:${b.lastPre}:${b.lastPost}`,
+         "两会话签名不同（签名能区分压缩状态）");
+    }
   }
 }
 
@@ -574,13 +588,24 @@ section("全仓审查｜文案拼接 + dispose 清理");
   ok(/data LIKE '%"timelineStatus"%'/.test(srcLib), "压缩计数用 timelineStatus 判据");
 
   // 实测：压缩统计与折叠层的 summaryCount 一致
-  const sid = "sess_91825e46-a145-4633-89da-a7f2252eb1d7";
-  const st = source.compactionStats({ sessionId: sid });
-  const { foldSession } = await importAbs("lib/handoff.js");
-  const x = foldSession(source.readSessionEvents({ sessionId: sid }).events);
-  if (st.ok) {
-    ok(st.count === x.summaryCount,
-       `压缩次数与折叠层一致（stats=${st.count} / 折叠=${x.summaryCount}）`);
+  // （同样不硬编码会话 ID，现场找一个有压缩记录的）
+  const compSid = source
+    .listSessions({ limit: 12 })
+    .map((s) => s.id)
+    .find((id) => {
+      const st = source.compactionStats({ sessionId: id });
+      return st.ok && st.count > 0;
+    });
+  if (!compSid) {
+    ok(false, "找不到有压缩记录的会话，无法核对计数口径");
+  } else {
+    const st = source.compactionStats({ sessionId: compSid });
+    const { foldSession } = await importAbs("lib/handoff.js");
+    const x = foldSession(source.readSessionEvents({ sessionId: compSid }).events);
+    if (st.ok) {
+      ok(st.count === x.summaryCount,
+         `压缩次数与折叠层一致（stats=${st.count} / 折叠=${x.summaryCount}）`);
+    }
   }
 }
 
